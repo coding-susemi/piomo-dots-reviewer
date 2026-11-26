@@ -214,7 +214,10 @@ export class McpHandler {
       // Application rejections are MCP tool results: Streamable HTTP requires
       // HTTP 200 so the model can read the reason and recover in-turn. The
       // semantic code and numeric status travel inside the result payload.
-      if (error instanceof Problem) return { result: toolFailure(error) };
+      if (error instanceof Problem) {
+        process.stderr.write(`${JSON.stringify({ event: "mcp_tool_rejection", tool: name, code: error.code, status: error.status })}\n`);
+        return { result: toolFailure(error) };
+      }
       throw error;
     }
   }

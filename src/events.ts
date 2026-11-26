@@ -235,6 +235,19 @@ export class Events {
       throw new Problem(400, "invalid_max_reviews_per_hour", "maxReviewsPerHour must be a positive integer");
     }
     this.#maxReviewsPerHour = options.maxReviewsPerHour;
+    this.#hydrateSubscriptions();
+  }
+
+  #hydrateSubscriptions(): void {
+    const now = this.#clock.now();
+    for (const record of this.#store.listSubscriptions(this.#owner)) {
+      if (record.state !== "disabled" && record.expiresAt <= now) continue;
+      const args: JsonObject =
+        deriveRunId(record.url, record.secret, REVIEW_REQUESTED_EVENT, { channel: REVIEW_CHANNEL }) === record.runId
+          ? { channel: REVIEW_CHANNEL }
+          : {};
+      this.#subscriptions.set(record.id, { record, arguments: args });
+    }
   }
 
   list(): Readonly<Record<string, unknown>> {
@@ -301,6 +314,7 @@ export class Events {
       if (canonicalJson(live.arguments) !== wanted) continue;
       if (wantedUrl !== undefined && live.record.url !== wantedUrl) continue;
       this.#subscriptions.delete(id);
+      this.#store.deleteSubscription(id);
     }
     return {};
   }

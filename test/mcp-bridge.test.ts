@@ -2076,3 +2076,156 @@ test("a failed bridge construction closes the Store instead of leaving its reten
   await server.close();
   assert.equal(secondTimers.intervals.size, 0, "close clears the retention sweep");
 });
+
+test("dots_tc_<request>_<turn>_<index> tool results resolve accepted tool paths for citation validation", async () => {
+  const h = await createHarness("dots-tc-observed-paths");
+  try {
+    await openPairing(h);
+    await subscribe(h, "sub", { channel: "dots-reviewer" });
+    const s0 = await startReview(
+      h,
+      reviewBody({
+        session_cwd: h.workDir,
+        require_citations: true,
+        messages: [{ role: "user", content: "Inspect the codebase." }],
+      }),
+    );
+    const { requestId: req0, nonce: nonce0 } = await reviewIdAndNonce(h, s0);
+    await fetchAll(h, req0, nonce0);
+    const tcOut = await tool(h, "submit_review", {
+      request_id: req0,
+      nonce: nonce0,
+      action: "tool_calls",
+      tool_calls: [{ id: "dot_vm_call_0", name: "read", arguments: { path: "src/discovered-only.ts" } }],
+    });
+    assert.equal(tcOut.isError, false);
+    const ev0 = await s0.reader.next();
+    assert.equal(ev0.kind, "event");
+    assert.equal(ev0.event, "tool_calls");
+    s0.destroy();
+
+    const s1 = await startReview(
+      h,
+      reviewBody({
+        turn_index: 1,
+        parent_request_id: req0,
+        session_cwd: h.workDir,
+        require_citations: true,
+        messages: [{ role: "user", content: "Inspect the codebase." }],
+        tool_results: [
+          {
+            tool_call_id: `dots_tc_${req0}_0_0`,
+            name: "read",
+            text: "export const ok = true;",
+            is_error: false,
+          },
+        ],
+      }),
+    );
+    const { requestId: req1, nonce: nonce1 } = await reviewIdAndNonce(h, s1);
+    await fetchAll(h, req1, nonce1);
+    const sub1 = await tool(h, "submit_review", {
+      request_id: req1,
+      nonce: nonce1,
+      action: "final",
+      verdict: "OKAY",
+      text: "Verified discovered file.",
+      cited_paths: ["src/discovered-only.ts"],
+    });
+    assert.equal(sub1.isError, false, JSON.stringify(sub1.payload));
+    const observed = sub1.payload["observed_paths"] as string[];
+    const cited = sub1.payload["cited_paths"] as string[];
+    assert.ok(observed.some((p) => p.endsWith("src/discovered-only.ts")));
+    assert.ok(cited.some((p) => p.endsWith("src/discovered-only.ts")));
+    const ev1 = await s1.reader.next();
+    assert.equal(ev1.kind, "event");
+    assert.equal(ev1.event, "final");
+    s1.destroy();
+  } finally {
+    await h.close();
+  }
+});
+
+test("restarting the bridge over an existing stateDir hydrates active subscriptions and preserves unsubscribe", async () => {
+  const h1 = await createHarness("rehydrate-subs");
+  try {
+    await openPairing(h1);
+    await subscribe(h1, "durable", { channel: "dots-reviewer" });
+    assert.equal(h1.server.events.subscriptionCounts().active, 1);
+    await h1.close();
+
+    const config = parseConfig({ port: 0, stateDir: h1.stateDir }, process.env);
+    const server2 = createBridgeServer({ config, clock: h1.clock.clock, timer: new ManualTimers(), pid: 4243, version: "test" });
+    try {
+      assert.equal(server2.events.subscriptionCounts().active, 1);
+      server2.events.unsubscribe({ name: "review.requested", arguments: { channel: "dots-reviewer" } });
+      assert.equal(server2.events.subscriptionCounts().active, 0);
+      await server2.close();
+
+      const server3 = createBridgeServer({ config, clock: h1.clock.clock, timer: new ManualTimers(), pid: 4244, version: "test" });
+      try {
+        assert.equal(server3.events.subscriptionCounts().active, 0);
+      } finally {
+        await server3.close();
+      }
+    } finally {
+      await server2.close();
+    }
+  } finally {
+    await h1.close();
+  }
+});
+
+test("startTunnel keeps explicit ngrokUrl when ngrok logs https://ngrok.com", async () => {
+  const { EventEmitter } = await import("node:events");
+  const { PassThrough } = await import("node:stream");
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  const child = Object.assign(new EventEmitter(), { stdout, stderr, pid: 9999, exitCode: 0, signalCode: null });
+  const observed: string[] = [];
+  const tunnel = startTunnel({
+    mode: "ngrok",
+    port: 47399,
+    ngrokUrl: "https://caregiver-backtrack-only.ngrok-free.dev",
+    onPublicUrl: (u) => observed.push(u),
+    spawnFn: (() => child) as unknown as typeof import("node:child_process").spawn,
+    killTreeFn: () => undefined,
+  });
+  stdout.write("Update available: https://ngrok.com/download\n");
+  stdout.write("Forwarding https://caregiver-backtrack-only.ngrok-free.dev -> http://localhost:47399\n");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(tunnel.publicUrl(), "https://caregiver-backtrack-only.ngrok-free.dev");
+  assert.deepEqual(observed, ["https://caregiver-backtrack-only.ngrok-free.dev"]);
+  await tunnel.stop();
+});
+
+test("submit_review normalizes bold/inline verdict headings to a standalone first-line token when prompt requests [OKAY]/[REJECT]", async () => {
+  const h = await createHarness("verdict-first-line");
+  try {
+    await openPairing(h);
+    await subscribe(h, "sub", { channel: "dots-reviewer" });
+    const stream = await startReview(
+      h,
+      reviewBody({
+        messages: [{ role: "user", content: "Reply with [OKAY] or [REJECT] on its own line." }],
+      }),
+    );
+    const { requestId, nonce } = await reviewIdAndNonce(h, stream);
+    await fetchAll(h, requestId, nonce);
+    const sub = await tool(h, "submit_review", {
+      request_id: requestId,
+      nonce,
+      action: "final",
+      verdict: "REJECT",
+      text: "**[REJECT]** Two blockers found.\n\n1. Fix foo.",
+    });
+    assert.equal(sub.isError, false, JSON.stringify(sub.payload));
+    const text = String(sub.payload["text"] ?? "");
+    const firstLine = text.split(/\r?\n/u)[0];
+    assert.equal(firstLine, "[REJECT]");
+    assert.ok(text.includes("**[REJECT]** Two blockers found."));
+    stream.destroy();
+  } finally {
+    await h.close();
+  }
+});

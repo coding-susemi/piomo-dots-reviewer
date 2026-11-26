@@ -715,6 +715,19 @@ export class Store {
     return row === undefined ? undefined : parseSubscription(row);
   }
 
+  listSubscriptions(owner?: string): readonly SubscriptionRecord[] {
+    const rows =
+      owner === undefined
+        ? this.db.prepare("SELECT * FROM subscriptions ORDER BY created_at ASC").all()
+        : this.db.prepare("SELECT * FROM subscriptions WHERE owner=? ORDER BY created_at ASC").all(requireText(owner, "owner"));
+    return rows.map((row) => parseSubscription(row));
+  }
+
+  deleteSubscription(id: string): boolean {
+    const result = this.db.prepare("DELETE FROM subscriptions WHERE id=?").run(requireText(id, "subscription_id"));
+    return changed(result) > 0;
+  }
+
   /**
    * Idempotently refresh an existing active `(run_id, url, secret)` row, or
    * insert it on first sight. Queued `reviews` rows are never touched, and the

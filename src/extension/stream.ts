@@ -388,10 +388,11 @@ async function runStream(runtime: StreamRuntime, input: StreamInput): Promise<vo
     });
     const tools = activeToolSpecs(declaredTools(context.messages), context.activeToolNames);
     const allowedNames = new Set(tools.map((tool) => tool.name));
+    const systemPromptText = systemPromptOf(context.messages);
     const payload = buildPayload({
       chain,
       messages,
-      systemPrompt: systemPromptOf(context.messages),
+      systemPrompt: systemPromptText,
       tools,
       options,
       maxToolTurns: runtime.maxToolTurns,
@@ -472,10 +473,22 @@ async function runStream(runtime: StreamRuntime, input: StreamInput): Promise<vo
           break;
         }
         case "final": {
-          const text = textField(data, "text");
-          if (text === null) {
+          const rawText = textField(data, "text");
+          if (rawText === null) {
             fail("error", "dots_reviewer_invalid_stream");
             break;
+          }
+          const verdict = textField(data, "verdict");
+          const combinedSources = [systemPromptText, ...messages.map((m) => m.content)].join("\n");
+          const needsToken =
+            (verdict === "OKAY" || verdict === "REJECT") &&
+            combinedSources.includes("[OKAY]") &&
+            combinedSources.includes("[REJECT]");
+          let text = rawText;
+          if (needsToken) {
+            const first = rawText.split(/\r?\n/u).find((line) => line.trim().length > 0) ?? "";
+            const cleaned = first.replace(/^[\s*_~`]+/u, "").replace(/[\s*_~`]+$/u, "").trim();
+            if (cleaned !== `[${verdict}]`) text = `[${verdict}]\n\n${rawText}`;
           }
           const usage = usageOf(readUsage(data));
           ensureStart();

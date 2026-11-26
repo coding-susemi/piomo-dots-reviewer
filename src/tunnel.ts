@@ -35,7 +35,8 @@ export interface Tunnel {
 }
 
 const SAFE_NGROK_URL = /^[A-Za-z0-9][A-Za-z0-9.:/-]{0,252}$/u;
-const PUBLIC_URL = /https:\/\/[A-Za-z0-9.-]+/gu;
+const PUBLIC_URL = /https:\/\/[A-Za-z0-9.-]+/u;
+const NGROK_TUNNEL_HOST = /\.(?:ngrok-free\.app|ngrok-free\.dev|ngrok\.app|ngrok\.dev|ngrok\.io)$/iu;
 
 function requirePort(port: number): number {
   if (!Number.isSafeInteger(port) || port <= 0 || port > 65535) {
@@ -109,6 +110,7 @@ export function startTunnel(options: TunnelOptions): Tunnel {
         : `https://${options.ngrokUrl}`;
   if (url !== null) options.onPublicUrl?.(url);
 
+  const explicitUrl = url;
   let buffer = "";
   const scan = (chunk: Buffer): void => {
     buffer += chunk.toString("utf8");
@@ -118,7 +120,8 @@ export function startTunnel(options: TunnelOptions): Tunnel {
       const match = PUBLIC_URL.exec(line);
       if (match === null) continue;
       const candidate = match[0];
-      if (url === candidate) continue;
+      if (!NGROK_TUNNEL_HOST.test(new URL(candidate).hostname)) continue;
+      if (explicitUrl !== null || url === candidate) continue;
       url = candidate;
       options.onPublicUrl?.(candidate);
     }

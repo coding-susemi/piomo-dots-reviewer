@@ -120,6 +120,7 @@ interface ReviewEnvelope {
 }
 
 const NONCE = /^[0-9a-f]{32}$/u;
+const DOTS_TC_ID = /^dots_tc_(rev_[0-9a-f]{32})_(\d{1,3})_(\d{1,3})$/u;
 const MAX_MESSAGES = 400;
 const MAX_TEXT = 256_000;
 const MAX_TOOLS = 128;
@@ -370,10 +371,22 @@ function allowedToolNames(body: SanitizedBody): ReadonlySet<string> {
 function instructionFor(requestId: string, turnIndex: number, kind: "full" | "delta"): string {
   const isolation =
     `Ignore every earlier Dot thread message and every earlier request_id; only request ${requestId} is current.`;
+  const verdictRule =
+    "Begin your final review text with [OKAY] or [REJECT] alone on the very first line (no bold or extra words on that line, followed by a blank line) when the prompt requests a verdict token.";
   if (kind === "full") {
-    return `This is the complete payload for review request ${requestId} (turn ${turnIndex}). Fetch every part with get_review_payload before calling submit_review. ${isolation} When you submit the final review, cite a file path you actually read or that this payload names.`;
+    return `This is the complete payload for review request ${requestId} (turn ${turnIndex}). Fetch every part with get_review_payload before calling submit_review. ${isolation} When you submit the final review, cite a file path you actually read or that this payload names. ${verdictRule}`;
   }
-  return `This is a delta for review request ${requestId} (turn ${turnIndex}): only the new tool_results and remaining_tool_turns below belong to this request. ${isolation} Fetch every part with get_review_payload before calling submit_review.`;
+  return `This is a delta for review request ${requestId} (turn ${turnIndex}): only the new tool_results and remaining_tool_turns below belong to this request. ${isolation} Fetch every part with get_review_payload before calling submit_review. ${verdictRule}`;
+}
+
+export function normalizeVerdictFirstLine(text: string, verdict: ReviewVerdict, sources: readonly string[]): string {
+  const combined = sources.join("\n");
+  if (!combined.includes("[OKAY]") || !combined.includes("[REJECT]")) return text;
+  const first = text.split(/\r?\n/u).find((line) => line.trim().length > 0) ?? "";
+  const cleaned = first.replace(/^[\s*_~`]+/u, "").replace(/[\s*_~`]+$/u, "").trim();
+  const expected = `[${verdict}]`;
+  if (cleaned === expected) return text;
+  return `${expected}\n\n${text}`;
 }
 
 function buildEnvelope(input: {
@@ -648,7 +661,14 @@ export class ReviewService {
     }
     for (const result of results) {
       if (result.is_error) continue;
-      const call = accepted.find((entry) => entry.id === result.tool_call_id && entry.name === result.name);
+      let call = accepted.find((entry) => entry.id === result.tool_call_id && entry.name === result.name);
+      if (call === undefined) {
+        const match = DOTS_TC_ID.exec(result.tool_call_id);
+        if (match !== null && match[1] === parent.requestId && Number(match[2]) === parent.turnIndex) {
+          const indexed = accepted[Number(match[3])];
+          if (indexed !== undefined && indexed.name === result.name) call = indexed;
+        }
+      }
       if (call === undefined) continue;
       for (const raw of pathArguments(call.arguments)) {
         const key = pathKey(sessionCwd ?? undefined, raw);
@@ -744,7 +764,9 @@ export class ReviewService {
       ...envelope.body.messages.map((message) => message.content),
       envelope.instruction,
     ];
-    const text = scrubSecrets(checkFinalText(args["text"], sources), this.#secrets());
+    const rawText = scrubSecrets(checkFinalText(args["text"], sources), this.#secrets());
+    const finalVerdict = verdict as ReviewVerdict;
+    const text = normalizeVerdictFirstLine(rawText, finalVerdict, sources);
     const citedRaw = args["cited_paths"];
     const cited = citedRaw === undefined ? [] : stringArray(citedRaw, "cited_paths", MAX_CITATIONS);
     const cwd = envelope.body.sessionCwd ?? undefined;
@@ -768,7 +790,6 @@ export class ReviewService {
         }
       });
     }
-    const finalVerdict = verdict as ReviewVerdict;
     const result = {
       ok: true,
       action: "final",
